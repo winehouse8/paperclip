@@ -1,0 +1,127 @@
+From 9a6badd549699df898c4ab6262c8d45ec63a47f0 Mon Sep 17 00:00:00 2001
+From: Lab Maintenance <maintainer@example.invalid>
+Date: Tue, 29 Dec 2026 22:46:09 +0900
+Subject: [PATCH] Recognize a prior review decision when the run predates
+ attempt tracking
+
+---
+ .../heartbeat-process-recovery.helper.ts      | 40 +++++++++++++++++++
+ server/src/services/recovery/service.ts       | 36 ++++++++++++++---
+ 2 files changed, 71 insertions(+), 5 deletions(-)
+
+diff --git a/server/src/__tests__/heartbeat-process-recovery.helper.ts b/server/src/__tests__/heartbeat-process-recovery.helper.ts
+index bc79c4ff1..5247e9be4 100644
+--- a/server/src/__tests__/heartbeat-process-recovery.helper.ts
++++ b/server/src/__tests__/heartbeat-process-recovery.helper.ts
+@@ -101,6 +101,7 @@ import {
+   executionWorkspaces,
+   heartbeatRunEvents,
+   heartbeatRuns,
++  issueExecutionDecisions,
+   issueComments,
+   issueQuestionResponseDeliveries,
+   issueApprovals,
+@@ -11728,6 +11729,45 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
+     expect(updated?.assigneeAgentId).toBe(agentId);
+   });
+ 
++  it.each(["old", "other", "none"])("uses the recorded decision for a prior review attempt without an attempt ID (%s)", async (kind) => {
++    const prior = kind === "old";
++    const decisionId = randomUUID();
++    const reason = "execution_review_participant_recovery";
++    const { companyId, issueId, runId, wakeupRequestId, agentId, stageId } = await seedInReviewParticipantRunFixture();
++    const attempt = randomUUID();
++    const finishedAt = new Date("2026-03-19T00:05:00.000Z");
++    const [row] = await db.select().from(issues).where(eq(issues.id, issueId));
++    if (kind !== "none") {
++      await db.insert(issueExecutionDecisions).values({
++        id: decisionId, companyId, issueId, stageId, stageType: "review",
++        actorAgentId: agentId, outcome: "changes_requested", body: "Please revise.",
++        createdByRunId: prior ? runId : null,
++      });
++    }
++    await db.update(issues).set({
++      executionRunId: null, executionAgentNameKey: null, executionLockedAt: null,
++      executionState: { ...row.executionState!, currentStageAttemptId: attempt,
++        lastDecisionId: kind === "none" ? null : decisionId, lastDecisionOutcome: kind === "none" ? null : "changes_requested" },
++    }).where(eq(issues.id, issueId));
++    await db.update(heartbeatRuns).set({
++      status: "cancelled", errorCode: "issue_reassigned", finishedAt,
++      contextSnapshot: { issueId, taskId: issueId, retryReason: reason, wakeReason: reason,
++        currentStageId: stageId },
++    }).where(eq(heartbeatRuns.id, runId));
++    await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt })
++      .where(eq(agentWakeupRequests.id, wakeupRequestId));
++    const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
++    expect(result.escalated).toBe(prior ? 0 : 1);
++    expect(result.reviewParticipantRequeued).toBe(0);
++    const updated = await selectRecoveryIssueById(issueId);
++    expect(result.issueIds).toEqual(prior ? [] : [issueId]);
++    if (prior) {
++      expect(updated?.status).toBe("in_review");
++      expect(await selectRecoveryActionsForIssue(issueId)).toHaveLength(0);
++    }
++    expect(updated?.assigneeAgentId).toBe(agentId);
++  });
++
+   it("escalates an execution-review participant whose interrupted run has spent its transient retry budget", async () => {
+     const { companyId, agentId, issueId, runId, wakeupRequestId } =
+       await seedInReviewParticipantRunFixture();
+diff --git a/server/src/services/recovery/service.ts b/server/src/services/recovery/service.ts
+index eb835bf64..6e7359c8d 100644
+--- a/server/src/services/recovery/service.ts
++++ b/server/src/services/recovery/service.ts
+@@ -112,6 +112,7 @@ import {
+   budgetPolicies,
+   heartbeatRunWatchdogDecisions,
+   heartbeatRuns,
++  issueExecutionDecisions,
+   issueAttachments,
+   issueComments,
+   issueApprovals,
+@@ -5338,15 +5339,40 @@ export function recoveryService(
+           : null;
+       // A new submission can reuse both the stage and the reviewer. Its first
+       // wake may still be in transit when the sweep observes the previous retry.
+-      // Preserve existing handling for older runs without an attempt identifier.
+       const previousAttempt = readNonEmptyString(
+         parseObject(latestParticipantRun?.contextSnapshot).currentStageAttemptId,
+       );
+-      const participantLatestRunForRecovery =
++      let belongsToPriorAttempt = Boolean(
+         previousAttempt && pendingExecutionState?.currentStageAttemptId &&
+-          previousAttempt !== pendingExecutionState.currentStageAttemptId
+-          ? null
+-          : latestParticipantRun;
++          previousAttempt !== pendingExecutionState.currentStageAttemptId,
++      );
++      // Older snapshots have no attempt ID. A reassignment can cancel the very
++      // run that recorded changes_requested. Check the exact decision, not time.
++      if (
++        !previousAttempt && participantAgentId &&
++        latestParticipantRun?.status === "cancelled" &&
++        latestParticipantRun.errorCode === "issue_reassigned" &&
++        pendingExecutionState?.currentStageAttemptId &&
++        pendingExecutionState.currentStageId &&
++        pendingExecutionState.lastDecisionOutcome === "changes_requested" &&
++        pendingExecutionState.lastDecisionId
++      ) {
++        const decision = issueExecutionDecisions;
++        const [match] = await db
++          .select({ id: decision.id })
++          .from(decision)
++          .where(and(
++            eq(decision.companyId, issue.companyId),
++            eq(decision.issueId, issue.id),
++            eq(decision.id, pendingExecutionState.lastDecisionId),
++            eq(decision.stageId, pendingExecutionState.currentStageId),
++            eq(decision.actorAgentId, participantAgentId),
++            eq(decision.createdByRunId, latestParticipantRun.id),
++            eq(decision.outcome, "changes_requested"),
++          ));
++        belongsToPriorAttempt = Boolean(match);
++      }
++      const participantLatestRunForRecovery = belongsToPriorAttempt ? null : latestParticipantRun;
+       const executionRecoverySource =
+         issue.status === "in_review"
+           ? participantLatestRunForRecovery

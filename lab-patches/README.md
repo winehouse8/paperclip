@@ -14,6 +14,11 @@
 - [두 번째 수정과 회귀 시험](v2026.1221.0/0002-review-attempt.patch)을 첫 패치 다음에 적용한다. 같은 담당자가 같은 단계에서 새 판본을 검토할 때 이전 시도의 취소된 자동 복구를 새 시도의 실패로 처리할 수 있었다.
 - 배정과 복구 요청에 기존 단계 시도 ID를 전달한다. 두 ID가 있고 서로 다를 때만 직전 시도의 실행을 복구 판단에서 제외한다. 같은 시도이거나 과거 저장본에 ID가 없으면 기존 처리 방식을 유지한다. 새 타이머나 DB 변경은 없다.
 
+## v2026.1221.0 · 구판에서 시작한 검토의 재제출
+
+- [세 번째 수정과 회귀 시험](v2026.1221.0/0003-prior-decision.patch)을 두 번째 패치 다음에 적용한다. 시도 ID가 없는 이전 실행 중 담당자 변경으로 취소된 건에 한해, 같은 조직·과제·단계·담당자의 직전 보완 판정을 실제로 저장한 실행인지 확인한다.
+- 기존 판정과 실행 ID까지 일치하면 종료한 검토로 구분한다. 판정이 없거나 실행이 다르면 기존 차단 처리를 유지한다. 과거 과제 상태나 판정, 권한을 수정하지 않는다.
+
 ## 재현
 
 Node.js 24와 pnpm 9.15.4를 사용한다. 운영 데이터와 자격증명을 연결하지 않은 새 작업 사본에서 실행한다. 테스트용 임시 디렉터리도 Git 저장소 밖에 둔다.
@@ -27,8 +32,9 @@ test "$(git rev-parse 'v2026.1221.0^{commit}')" = f5ed6c430eaae358e0312eaaebfc5c
 git worktree add -b lab/review-handoff ../paperclip-fixed v2026.1221.0
 git -C ../paperclip-fixed am --committer-date-is-author-date "$PWD/lab-patches/v2026.1221.0/0001-review-handoff.patch"
 git -C ../paperclip-fixed am --committer-date-is-author-date "$PWD/lab-patches/v2026.1221.0/0002-review-attempt.patch"
+git -C ../paperclip-fixed am --committer-date-is-author-date "$PWD/lab-patches/v2026.1221.0/0003-prior-decision.patch"
 cd ../paperclip-fixed
-test "$(git rev-parse 'HEAD^{tree}')" = ec8419e65e79482354b293a20b39670ee4e8c5e7
+test "$(git rev-parse 'HEAD^{tree}')" = 57a63934b3b2b15299864155ae5f9e6fdb006fb3
 pnpm install --frozen-lockfile
 node scripts/ensure-plugin-build-deps.mjs
 pnpm --filter @paperclipai/paperclip-runner run build:typescript
