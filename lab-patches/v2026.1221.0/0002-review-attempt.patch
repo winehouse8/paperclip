@@ -1,0 +1,157 @@
+From bf07e0246f6486a743ac022587504c2f1a9c2500 Mon Sep 17 00:00:00 2001
+From: Lab Maintenance <maintainer@example.invalid>
+Date: Tue, 29 Dec 2026 22:26:49 +0900
+Subject: [PATCH] Scope execution-review recovery to the current stage attempt
+
+---
+ .../heartbeat-process-recovery.helper.ts      | 35 +++++++++++++++++++
+ .../modules/wake-queue/adapters/postgres.ts   |  2 ++
+ server/src/services/heartbeat/scheduling.ts   |  1 +
+ .../src/services/recovery/run-context-read.ts |  2 +-
+ server/src/services/recovery/service.ts       | 14 +++++++-
+ 5 files changed, 52 insertions(+), 2 deletions(-)
+
+diff --git a/server/src/__tests__/heartbeat-process-recovery.helper.ts b/server/src/__tests__/heartbeat-process-recovery.helper.ts
+index 519d33ad6..bc79c4ff1 100644
+--- a/server/src/__tests__/heartbeat-process-recovery.helper.ts
++++ b/server/src/__tests__/heartbeat-process-recovery.helper.ts
+@@ -11699,6 +11699,35 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
+     ).not.toHaveProperty("modelProfile");
+   });
+ 
++  it.each([true, false])("isolates failed automatic recovery from a prior review attempt (prior=%s)", async (prior) => {
++    const reason = "execution_review_participant_recovery";
++    const { issueId, runId, wakeupRequestId, agentId, stageId } = await seedInReviewParticipantRunFixture();
++    const attempt = randomUUID();
++    const finishedAt = new Date("2026-03-19T00:05:00.000Z");
++    const [row] = await db.select().from(issues).where(eq(issues.id, issueId));
++    await db.update(issues).set({
++      executionRunId: null, executionAgentNameKey: null, executionLockedAt: null,
++      executionState: { ...row.executionState!, currentStageAttemptId: attempt },
++    }).where(eq(issues.id, issueId));
++    await db.update(heartbeatRuns).set({
++      status: "cancelled", errorCode: "issue_reassigned", finishedAt,
++      contextSnapshot: { issueId, taskId: issueId, retryReason: reason, wakeReason: reason,
++        currentStageId: stageId, currentStageAttemptId: prior ? randomUUID() : attempt },
++    }).where(eq(heartbeatRuns.id, runId));
++    await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt })
++      .where(eq(agentWakeupRequests.id, wakeupRequestId));
++    const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
++    expect(result.escalated).toBe(prior ? 0 : 1);
++    expect(result.reviewParticipantRequeued).toBe(0);
++    const updated = await selectRecoveryIssueById(issueId);
++    expect(result.issueIds).toEqual(prior ? [] : [issueId]);
++    if (prior) {
++      expect(updated?.status).toBe("in_review");
++      expect(await selectRecoveryActionsForIssue(issueId)).toHaveLength(0);
++    }
++    expect(updated?.assigneeAgentId).toBe(agentId);
++  });
++
+   it("escalates an execution-review participant whose interrupted run has spent its transient retry budget", async () => {
+     const { companyId, agentId, issueId, runId, wakeupRequestId } =
+       await seedInReviewParticipantRunFixture();
+@@ -12020,6 +12049,11 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
+   it("retries a pending execution-review participant once before blocking with a recovery action", async () => {
+     const { companyId, agentId, issueId, runId, stageId } =
+       await seedInReviewParticipantRunFixture();
++    const attempt = randomUUID();
++    const [prior] = await db.select().from(issues).where(eq(issues.id, issueId));
++    await db.update(issues).set({
++      executionState: { ...prior.executionState!, currentStageAttemptId: attempt },
++    }).where(eq(issues.id, issueId));
+     const heartbeat = heartbeatService(db);
+ 
+     await heartbeat.resumeQueuedRuns();
+@@ -12049,6 +12083,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
+       retryReason: "execution_review_participant_recovery",
+       source: "issue.execution_review_recovery",
+       retryOfRunId: runId,
++      currentStageAttemptId: attempt,
+       currentStageId: stageId,
+       currentStageType: "review",
+       reviewRecoveryInstruction: expect.stringContaining(
+diff --git a/server/src/modules/wake-queue/adapters/postgres.ts b/server/src/modules/wake-queue/adapters/postgres.ts
+index 47069d8b3..8ea8edd0e 100644
+--- a/server/src/modules/wake-queue/adapters/postgres.ts
++++ b/server/src/modules/wake-queue/adapters/postgres.ts
+@@ -769,6 +769,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
+               retryOfRunId: finishingRun.id,
+               retryReason: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON,
+               currentStageId: executionState?.currentStageId ?? null,
++              currentStageAttemptId: executionState?.currentStageAttemptId ?? null,
+               currentStageType: executionState?.currentStageType ?? null,
+             },
+             "normal_model",
+@@ -800,6 +801,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
+               source: "issue.execution_review_recovery",
+               retryOfRunId: finishingRun.id,
+               currentStageId: executionState?.currentStageId ?? null,
++              currentStageAttemptId: executionState?.currentStageAttemptId ?? null,
+               currentStageType: executionState?.currentStageType ?? null,
+               reviewRecoveryInstruction:
+                 "The previous reviewer run ended while this execution-review stage was still pending. Submit the review decision now, or mark the issue blocked with the exact unblock action.",
+diff --git a/server/src/services/heartbeat/scheduling.ts b/server/src/services/heartbeat/scheduling.ts
+index c836be0b4..26812dde5 100644
+--- a/server/src/services/heartbeat/scheduling.ts
++++ b/server/src/services/heartbeat/scheduling.ts
+@@ -745,6 +745,7 @@ export function createHeartbeatScheduling(
+       ? {
+           retryReason: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON,
+           currentStageId: executionState?.currentStageId ?? null,
++          currentStageAttemptId: executionState?.currentStageAttemptId ?? null,
+           currentStageType: executionState?.currentStageType ?? null,
+           reviewRecoveryInstruction:
+             "The previous reviewer run reached provider quota. Resume this execution-review stage now that the quota wait has elapsed.",
+diff --git a/server/src/services/recovery/run-context-read.ts b/server/src/services/recovery/run-context-read.ts
+index e5cf01ebb..540473b62 100644
+--- a/server/src/services/recovery/run-context-read.ts
++++ b/server/src/services/recovery/run-context-read.ts
+@@ -2,7 +2,7 @@ import { heartbeatRuns } from "@paperclipai/db";
+ import { sql } from "drizzle-orm";
+ 
+ const recoveryContextKeys = [
+-  "issueId", "taskId", "retryReason", "source", "wakeReason",
++  "issueId", "taskId", "currentStageAttemptId", "retryReason", "source", "wakeReason",
+   "handoffReason", "handoffRequired", "handoffAttempt", "maxHandoffAttempts",
+   "sourceRunId", "resumeFromRunId", "missingDisposition",
+   "providerQuotaRetryNotBefore", "transientRetryNotBefore",
+diff --git a/server/src/services/recovery/service.ts b/server/src/services/recovery/service.ts
+index f74de37da..eb835bf64 100644
+--- a/server/src/services/recovery/service.ts
++++ b/server/src/services/recovery/service.ts
+@@ -5328,7 +5328,7 @@ export function recoveryService(
+         continue;
+       }
+ 
+-      const participantLatestRunForRecovery =
++      const latestParticipantRun =
+         issue.status === "in_review" && participantAgentId
+           ? await getLatestIssueRunForAgent(
+               issue.companyId,
+@@ -5336,6 +5336,17 @@ export function recoveryService(
+               participantAgentId,
+             )
+           : null;
++      // A new submission can reuse both the stage and the reviewer. Its first
++      // wake may still be in transit when the sweep observes the previous retry.
++      // Preserve existing handling for older runs without an attempt identifier.
++      const previousAttempt = readNonEmptyString(
++        parseObject(latestParticipantRun?.contextSnapshot).currentStageAttemptId,
++      );
++      const participantLatestRunForRecovery =
++        previousAttempt && pendingExecutionState?.currentStageAttemptId &&
++          previousAttempt !== pendingExecutionState.currentStageAttemptId
++          ? null
++          : latestParticipantRun;
+       const executionRecoverySource =
+         issue.status === "in_review"
+           ? participantLatestRunForRecovery
+@@ -5872,6 +5883,7 @@ export function recoveryService(
+           retryOfRunId: participantLatestRun.id,
+           extraContext: {
+             currentStageId: pendingExecutionState.currentStageId ?? null,
++            currentStageAttemptId: pendingExecutionState.currentStageAttemptId ?? null,
+             currentStageType: pendingExecutionState.currentStageType ?? null,
+             reviewRecoveryInstruction:
+               "The previous reviewer run ended while this execution-review stage was still pending. Submit the review decision now, or mark the issue blocked with the exact unblock action.",
